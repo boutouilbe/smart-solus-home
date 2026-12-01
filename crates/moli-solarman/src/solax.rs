@@ -6,10 +6,10 @@
 //! for `HYBRID | GEN2 | X1`; Apache-2.0, see `NOTICE`). 32-bit values are
 //! low word first (that plugin's `order32 = "little"`).
 //!
-//! Where the plugin offers more than one register for the same quantity on
-//! this generation (the day's and the lifetime production), the block
-//! 0x0094 is the one read: to be checked against a Home Assistant reading
-//! the same inverter before it is trusted. Read only: nothing here writes.
+//! Production from 0x0050 (the day's, tenths of kWh) and 0x0052 (lifetime,
+//! Wh), the plugin's Gen2 entries; checked once against Home Assistant
+//! reading the same inverter. Everything is read in one request. Read only:
+//! nothing here writes.
 
 use std::time::Instant;
 
@@ -120,7 +120,7 @@ impl Map for Solax {
     }
 
     fn asks(&self) -> Vec<Ask> {
-        vec![Ask::input(0x0000, 0x4C), Ask::input(0x0094, 4)]
+        vec![Ask::input(0x0000, 0x54)]
     }
 
     fn device(&self, instance: &InstanceId, id: DeviceId) -> Device {
@@ -205,7 +205,7 @@ impl Map for Solax {
         put(
             &mut out,
             "battery_voltage",
-            signed(0x0014, 10.0, 1),
+            signed(0x0014, 100.0, 2),
             (0.0, 1000.0),
         );
         put(
@@ -242,10 +242,10 @@ impl Map for Solax {
         put(
             &mut out,
             "energy_today",
-            scaled(0x0096, 10.0, 1),
+            scaled(0x0050, 10.0, 1),
             (0.0, 200.0),
         );
-        let lifetime = std::iter::once(("energy", 0x0094, 0x0095, 10.0)).chain(TOTALS);
+        let lifetime = std::iter::once(("energy", 0x0052, 0x0053, 1000.0)).chain(TOTALS);
         for (key, low, high, by) in lifetime {
             if let Some(total) = low_first(regs, low, high)
                 .map(|v| round(v / by, 2))
@@ -278,7 +278,7 @@ mod tests {
     /// Registers built by hand from the map (never seen on a real inverter):
     /// they prove the map is read as written, not that it is right.
     fn frame() -> Regs {
-        let mut main = vec![0u16; 0x4C];
+        let mut main = vec![0u16; 0x54];
         main[0x00] = 2361; // grid 236.1 V
         main[0x01] = 19; // 1.9 A
         main[0x02] = 387; // inverter 387 W
@@ -291,7 +291,7 @@ mod tests {
         main[0x09] = 2; // normal
         main[0x0A] = 28;
         main[0x0B] = 543;
-        main[0x14] = 575; // battery 57.5 V
+        main[0x14] = 5293; // battery 52.93 V
         main[0x15] = 100; // 1.00 A
         main[0x16] = 55; // charging 55 W
         main[0x18] = 42; // 42 °C
@@ -300,10 +300,12 @@ mod tests {
         main[0x20] = 32_535; // charged 3253.5 kWh
         main[0x46] = 0xFFD6; // meter −42 W (drawing 42 W), low word
         main[0x47] = 0xFFFF; // high word
+        main[0x50] = 62; // today 6.2 kWh
+        // Lifetime production 38 323.3 kWh = 38 323 300 Wh: 0x0248 C464.
+        main[0x52] = 0xC464;
+        main[0x53] = 0x0248;
         let mut regs = Regs::default();
         regs.push(0x0000, main);
-        // Lifetime production 38 323.3 kWh = 383 233 tenths: 0x0005 D901.
-        regs.push(0x0094, vec![0xD901, 0x0005, 62, 0]);
         regs
     }
 
@@ -325,7 +327,7 @@ mod tests {
             ("load_power", 429.0),
             ("battery_power", -55.0),
             ("battery", 97.0),
-            ("battery_voltage", 57.5),
+            ("battery_voltage", 52.93),
             ("battery_current", 1.0),
             ("battery_temperature", 42.0),
             ("grid_voltage", 236.1),
@@ -367,14 +369,14 @@ mod tests {
             (3, "off"),
         ] {
             let mut regs = Regs::default();
-            let mut main = vec![0u16; 0x4C];
+            let mut main = vec![0u16; 0x54];
             main[0x09] = raw;
             regs.push(0x0000, main);
             let v: HashMap<_, _> = solax.readings(&regs, Instant::now()).into_iter().collect();
             assert_eq!(v["state"], Value::Text(name.into()), "{raw}");
         }
         let mut regs = Regs::default();
-        let mut main = vec![0u16; 0x4C];
+        let mut main = vec![0u16; 0x54];
         main[0x09] = 42;
         regs.push(0x0000, main);
         let v: HashMap<_, _> = solax.readings(&regs, Instant::now()).into_iter().collect();
@@ -385,12 +387,13 @@ mod tests {
     fn a_counter_never_goes_back_and_absurd_values_are_left_out() {
         let mut solax = Solax::new();
         let _ = solax.readings(&frame(), Instant::now());
-        let mut main = vec![0u16; 0x4C];
+        let mut main = vec![0u16; 0x54];
         main[0x1C] = 250; // 250 %
         main[0x1D] = 28_000; // less than before
+        main[0x52] = 0xC464;
+        main[0x53] = 0x0248;
         let mut regs = Regs::default();
         regs.push(0x0000, main);
-        regs.push(0x0094, vec![0xD901, 0x0005, 62, 0]);
         let v: HashMap<_, _> = solax.readings(&regs, Instant::now()).into_iter().collect();
         assert!(!v.contains_key("battery"));
         assert!(!v.contains_key("battery_discharge_energy"));
