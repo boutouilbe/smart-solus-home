@@ -32,6 +32,18 @@ const logo = /<svg viewBox="0 0 32 32" aria-hidden="true">\s*<circle cx="16" cy=
 if (!logo.test(sv)) throw new Error('logo Moli introuvable dans Maison.svelte');
 sv = sv.replace(logo, '<img src="/smart-solus-logo.jpg" alt="" aria-hidden="true" style="display:block;width:36px;height:36px;border-radius:9px;object-fit:cover" />');
 writeFileSync(m, sv);
+const fixes = [
+  ['src/maison/Maison.svelte', [["name: 'Moli', orb", "name: 'Smart-Solus', orb"], ["?? 'Moli'}", "?? 'Smart-Solus'}"]]],
+  ['src/maison/moli/MoliSheet.svelte', [['aria-label="Moli"', 'aria-label="Smart-Solus"'], ['<h2>Moli</h2>', '<h2>Smart-Solus</h2>']]],
+  ['src/maison/pages/Infra.svelte', [['/>Moli</h2>', '/>Smart-Solus Home</h2>']]],
+  ['src/maison/pages/Automatismes.svelte', [["assistant: 'Moli'", "assistant: 'Smart-Solus'"]]],
+  ['src/maison/pages/Moli.svelte', [['<h1>Moli</h1>', '<h1>Smart-Solus</h1>']]],
+];
+for (const [f, pairs] of fixes) {
+  let s = readFileSync(f, 'utf8');
+  for (const [a, b] of pairs) { if (s.includes(a)) s = s.split(a).join(b); else console.log(`(absent) ${f} : ${a}`); }
+  writeFileSync(f, s);
+}
 console.log(`Smart-Solus Home : ${n} fichiers de textes, titre, icone et logo`);
 EOF
 RUN node /tmp/smart-solus.mjs
