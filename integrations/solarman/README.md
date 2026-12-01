@@ -126,8 +126,9 @@ Certains SolaX X1-Hybrid Gen2 parlent Modbus TCP sur leur propre prise réseau :
 Solarman, `transport = "modbus_tcp"`, `port = 502`, `slave = 1`, `model = "solax-x1-gen2"`. Le
 numéro d'enregistreur n'existe pas : l'appareil prend le nom de l'instance. Registres d'entrée
 (0x04), adresses et échelles du plugin SolaX de homeassistant-solax-modbus (entrées permises à
-`HYBRID | GEN2 | X1`, Apache-2.0, voir `NOTICE`) ; mots de 32 bits poids faible d'abord. Deux
-blocs : 0x0000 à 0x004B et 0x0094 à 0x0097.
+`HYBRID | GEN2 | X1`, Apache-2.0, voir `NOTICE`) ; mots de 32 bits poids faible d'abord. Une
+seule requête par lecture : 0x0000 à 0x0053. `poll_seconds` (10 par défaut, 10 au minimum)
+espace les lectures, par exemple 60 à côté d'un Home Assistant qui lit déjà l'onduleur.
 
 - `power` : **puissance des panneaux** (entrée 1 + entrée 2), ce que compte `energy`.
 - `state` : `waiting`, `checking`, `normal`, `off`, `permanent_fault`, `update`, `eps_check`,
@@ -138,9 +139,10 @@ blocs : 0x0000 à 0x004B et 0x0094 à 0x0097.
   décharge), tension, courant et température de la batterie, réseau, température interne, entrées
   PV, compteurs à vie `battery_charge_energy`, `battery_discharge_energy`, `energy_import`,
   `energy_export` (un compteur à zéro n'est pas publié).
-- **À vérifier sur l'installation, contre Home Assistant au même instant** : la production du jour
-  et la production totale (0x0096 et 0x0094, le plugin propose aussi 0x0050 et 0x0052 pour cette
-  génération), et le sens des signes.
-- **Un seul client ?** Certains onduleurs n'acceptent qu'une connexion Modbus TCP à la fois : à
-  côté d'un Home Assistant qui le lit déjà, surveiller la santé de sa communication pendant l'essai.
+- Production : du jour en 0x0050 (dixièmes de kWh), totale en 0x0052 (Wh), à confirmer contre
+  Home Assistant. Déjà comparés une fois : batterie, puissances, mode et signes concordent ; la
+  tension batterie est en centièmes de volt sur cette génération.
+- **Un seul client ?** Lu toutes les 10 s à côté d'un Home Assistant, un onduleur a fait passer
+  la santé de communication de Home Assistant à « Degraded » : espacer les lectures
+  (`poll_seconds`) et surveiller cette santé pendant l'essai.
 - **Pas fait** : le code de défaut, les X3, les Gen3 et Gen4, tout réglage (rien n'est jamais écrit).
