@@ -805,23 +805,31 @@ fn note_address(id: &str, device: &seek::Wanted, ip: &str, version: Version) {
 /// claims, unless it seems to come from this host itself. Behind the NAT of
 /// a container on a Mac (Docker Desktop, OrbStack) every broadcast arrives
 /// from 127.0.0.1, and taking that address would replace the one the search
-/// by key found; only the device's own `ip` says where it is then. The link
-/// still has to prove the key at that address.
+/// by key found; only the device's own `ip` says where it is then. Behind
+/// Docker Desktop on Windows they all arrive from the bridge's gateway
+/// (172.17.0.1): a private sender outside the /24 of the device's own private
+/// `ip` is such a NAT, and the claim wins. The link still has to prove the
+/// key at that address.
 fn broadcast_address(from: IpAddr, json: &serde_json::Value) -> Option<Ipv4Addr> {
     let usable = |ip: Ipv4Addr| {
         !(ip.is_loopback() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast())
     };
+    let claim = || {
+        json.get("ip")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse().ok())
+            .filter(|ip: &Ipv4Addr| usable(*ip) && ip.is_private())
+    };
     match from {
-        IpAddr::V4(ip) if usable(ip) => Some(ip),
+        IpAddr::V4(ip) if usable(ip) => match claim() {
+            Some(c) if ip.is_private() && c.octets()[..3] != ip.octets()[..3] => Some(c),
+            _ => Some(ip),
+        },
         IpAddr::V4(ip) if !ip.is_loopback() => None,
         IpAddr::V6(ip) if !ip.is_loopback() => None,
         // A claim is believed only for a home network address: a program
         // on this host cannot send the links anywhere else.
-        _ => json
-            .get("ip")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .filter(|ip: &Ipv4Addr| usable(*ip) && ip.is_private()),
+        _ => claim(),
     }
 }
 
@@ -930,6 +938,23 @@ mod tests {
             assert_eq!(broadcast_address(nat, &claim), None, "{bad} is no address");
         }
         assert_eq!(broadcast_address(nat, &serde_json::json!({})), None);
+        let bridge: IpAddr = "172.17.0.1".parse().unwrap();
+        assert_eq!(
+            broadcast_address(bridge, &claim),
+            Some("192.168.68.97".parse().unwrap()),
+            "behind Docker Desktop's bridge, the device's own address"
+        );
+        let same_net = serde_json::json!({"ip": "192.168.68.97"});
+        assert_eq!(
+            broadcast_address("192.168.68.20".parse().unwrap(), &same_net),
+            Some("192.168.68.20".parse().unwrap()),
+            "on the same network, the sender still wins"
+        );
+        assert_eq!(
+            broadcast_address(bridge, &serde_json::json!({"ip": "8.8.8.8"})),
+            Some("172.17.0.1".parse().unwrap()),
+            "a public claim is never believed"
+        );
         let unspecified: IpAddr = "0.0.0.0".parse().unwrap();
         assert_eq!(
             broadcast_address(unspecified, &claim),
