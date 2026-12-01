@@ -80,6 +80,10 @@ pub struct Config {
     /// the default) or `modbus_tcp` (some sticks, a Solis one among them).
     #[serde(default)]
     pub transport: Transport,
+    /// Seconds between two readings (10 at least, 10 by default): longer for
+    /// an inverter that also answers another client, such as Home Assistant.
+    #[serde(default)]
+    pub poll_seconds: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -457,7 +461,10 @@ async fn run(solarman: &Solarman, ctx: &mut DriverCtx) -> anyhow::Result<()> {
         return run_solis(ctx, &mut logger, &id).await;
     }
     if let Some(map) = config.model.map() {
-        return run_map(ctx, &mut logger, &id, map, &tz).await;
+        let poll = config
+            .poll_seconds
+            .map_or(POLL, |s| Duration::from_secs(s.max(10)));
+        return run_map(ctx, &mut logger, &id, map, &tz, poll).await;
     }
     let mut inverter: Option<Inverter> = None;
     let mut online: Option<bool> = None;
@@ -630,6 +637,7 @@ async fn run_map(
     id: &DeviceId,
     mut map: Box<dyn Map>,
     tz: &TimeZone,
+    poll: Duration,
 ) -> anyhow::Result<()> {
     let mut shown = false;
     let mut refused = false;
@@ -700,7 +708,7 @@ async fn run_map(
                 }
             }
         }
-        if !pause(ctx, POLL).await {
+        if !pause(ctx, poll).await {
             return Ok(());
         }
     }
