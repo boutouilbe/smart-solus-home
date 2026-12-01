@@ -1,4 +1,4 @@
-# Solarman : micro-onduleurs Deye et TSUN, onduleurs Solis et ZCS Azzurro
+# Solarman : micro-onduleurs Deye et TSUN, onduleurs Solis, ZCS Azzurro et SolaX
 
 Pilote natif `crates/moli-solarman`. Une instance = un enregistreur Wi-Fi Solarman (celui intégré
 aux micro-onduleurs Deye) ou une clé Solis. **Lecture seule** : seules les fonctions Modbus de
@@ -119,3 +119,28 @@ derrière un Connext : il faut un kit Wi-Fi ou Ethernet (ZSM-WIFI).
   en recul ni en saut de plus de 100 kWh, hors ligne sans avertissement.
 - **Pas fait** : les triphasés (3PH KTL-V3, 3PH HYD), le 1PH TLM à deux entrées, le code de
   défaut en clair, tout réglage (rien n'est jamais écrit).
+
+## SolaX X1-Hybrid Gen2 (SK-SU) : sans enregistreur, en Modbus TCP direct
+
+Certains SolaX X1-Hybrid Gen2 parlent Modbus TCP sur leur propre prise réseau : pas de clé
+Solarman, `transport = "modbus_tcp"`, `port = 502`, `slave = 1`, `model = "solax-x1-gen2"`. Le
+numéro d'enregistreur n'existe pas : l'appareil prend le nom de l'instance. Registres d'entrée
+(0x04), adresses et échelles du plugin SolaX de homeassistant-solax-modbus (entrées permises à
+`HYBRID | GEN2 | X1`, Apache-2.0, voir `NOTICE`) ; mots de 32 bits poids faible d'abord. Deux
+blocs : 0x0000 à 0x004B et 0x0094 à 0x0097.
+
+- `power` : **puissance des panneaux** (entrée 1 + entrée 2), ce que compte `energy`.
+- `state` : `waiting`, `checking`, `normal`, `off`, `permanent_fault`, `update`, `eps_check`,
+  `eps`, `self_test`, `idle`, `standby` (registre 0x0009, le mode de marche que Home Assistant
+  appelle `run_mode`).
+- `inverter_power` (sortie AC), `grid_power` (soutirée au réseau, négative en injection, d'après
+  le compteur 0x0046), `load_power` (sortie AC + réseau), `battery`, `battery_power` (positive en
+  décharge), tension, courant et température de la batterie, réseau, température interne, entrées
+  PV, compteurs à vie `battery_charge_energy`, `battery_discharge_energy`, `energy_import`,
+  `energy_export` (un compteur à zéro n'est pas publié).
+- **À vérifier sur l'installation, contre Home Assistant au même instant** : la production du jour
+  et la production totale (0x0096 et 0x0094, le plugin propose aussi 0x0050 et 0x0052 pour cette
+  génération), et le sens des signes.
+- **Un seul client ?** Certains onduleurs n'acceptent qu'une connexion Modbus TCP à la fois : à
+  côté d'un Home Assistant qui le lit déjà, surveiller la santé de sa communication pendant l'essai.
+- **Pas fait** : le code de défaut, les X3, les Gen3 et Gen4, tout réglage (rien n'est jamais écrit).

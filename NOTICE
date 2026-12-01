@@ -53,3 +53,10 @@ the message types and field names of the battery's local MQTT link, used by
 crates/moli-jackery/src/wire.rs. No code copied.
 Copyright (c) 2025 Jackery. Licensed under the MIT License; see
 licenses/jackery-MIT.txt.
+
+This product includes data derived from homeassistant-solax-modbus
+(https://github.com/wills106/homeassistant-solax-modbus),
+custom_components/solax_modbus/plugin_solax.py at commit
+4acd644e82c1405ea4aa99b678de239d55f2aaae: the SolaX X1-Hybrid Gen2 input
+register addresses and scales in crates/moli-solarman/src/solax.rs.
+Licensed under the Apache License, Version 2.0.

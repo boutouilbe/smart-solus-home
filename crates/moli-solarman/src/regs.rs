@@ -10,6 +10,8 @@ use moli_core::{Access, Device, DeviceId, InstanceId, Kind, PointSpec, Semantic,
 pub enum How {
     /// Modbus function 0x03 (holding registers).
     Holding,
+    /// Modbus function 0x04 (input registers).
+    Input,
     /// TSUN's own framing: a read code and its sub-code.
     Native(u8, u8),
 }
@@ -27,6 +29,15 @@ impl Ask {
     pub const fn holding(start: u16, count: u16) -> Self {
         Self {
             how: How::Holding,
+            start,
+            count,
+        }
+    }
+
+    #[must_use]
+    pub const fn input(start: u16, count: u16) -> Self {
+        Self {
+            how: How::Input,
             start,
             count,
         }

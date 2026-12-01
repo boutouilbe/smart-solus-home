@@ -10,6 +10,7 @@
 
 mod deye;
 mod regs;
+mod solax;
 mod solis;
 mod tsun;
 mod v5;
@@ -71,7 +72,8 @@ pub struct Config {
     /// The inverter behind the logger: `deye` (micro-inverter, the default),
     /// `solis` (S6-GR1P string inverter), `tsun-titan` or `tsun-gen4` (TSUN
     /// micro-inverters), `zcs-tl` or `zcs-hyd` (ZCS Azzurro 1PH TL-V3 and
-    /// HYD-ZSS-HP).
+    /// HYD-ZSS-HP), `solax-x1-gen2` (SolaX X1-Hybrid Gen2, spoken to on its
+    /// own network port: `transport = "modbus_tcp"`, `port = 502`).
     #[serde(default)]
     pub model: Model,
     /// How the logger is spoken to on its port: `v5` (Solarman's frames,
@@ -103,6 +105,9 @@ pub enum Model {
     ZcsTl,
     /// ZCS Azzurro HYD-ZSS-HP (single-phase hybrid).
     ZcsHyd,
+    /// SolaX X1-Hybrid Gen2 (SK-SU), without a logger: Modbus TCP on the
+    /// inverter's own port.
+    SolaxX1Gen2,
 }
 
 impl Model {
@@ -115,6 +120,7 @@ impl Model {
             Self::TsunGen4 => Box::new(tsun::Tsun::new(tsun::Family::Gen4)),
             Self::ZcsTl => Box::new(zcs::Zcs::new(zcs::Family::Tl)),
             Self::ZcsHyd => Box::new(zcs::Zcs::new(zcs::Family::Hyd)),
+            Self::SolaxX1Gen2 => Box::new(solax::Solax::new()),
         })
     }
 }
@@ -201,6 +207,7 @@ impl Logger {
     async fn ask(&mut self, ask: Ask) -> anyhow::Result<Vec<u16>> {
         let (code, sub) = match ask.how {
             How::Holding => return self.read((ask.start, ask.count)).await,
+            How::Input => return self.read_with(v5::INPUT, (ask.start, ask.count)).await,
             How::Native(code, sub) => (code, sub),
         };
         if self.transport != Transport::V5 {
@@ -411,6 +418,11 @@ async fn run(solarman: &Solarman, ctx: &mut DriverCtx) -> anyhow::Result<()> {
     let address = configured.parse::<Ipv4Addr>().ok();
     let follow = address.is_some_and(|ip| ip.is_private());
     let (first, mut serial, mut mac) = whereabouts(ctx, config, follow);
+    // An inverter spoken to without a logger has no logger serial to ask:
+    // its device is named after the instance alone.
+    if config.model == Model::SolaxX1Gen2 && serial.is_none() {
+        serial = Some(0);
+    }
 
     // The serial: configured, remembered, or asked on the network (the logger
     // only answers by day).
@@ -737,6 +749,11 @@ mod tests {
             ("tsun-gen4", Model::TsunGen4, Some("tsun gen4")),
             ("zcs-tl", Model::ZcsTl, Some("zcs azzurro 1ph tl-v3")),
             ("zcs-hyd", Model::ZcsHyd, Some("zcs azzurro hyd-zss-hp")),
+            (
+                "solax-x1-gen2",
+                Model::SolaxX1Gen2,
+                Some("solax x1-hybrid gen2"),
+            ),
         ] {
             let config: Config =
                 serde_json::from_value(serde_json::json!({ "host": "10.0.0.20", "model": name }))
@@ -754,19 +771,20 @@ mod tests {
 
     #[test]
     fn only_reads_are_ever_asked() {
-        // Modbus 0x03, or TSUN's read codes 0xA1 to 0xA4: nothing that writes.
+        // Modbus 0x03 or 0x04, or TSUN's read codes 0xA1 to 0xA4: nothing that writes.
         for model in [
             Model::TsunTitan,
             Model::TsunGen4,
             Model::ZcsTl,
             Model::ZcsHyd,
+            Model::SolaxX1Gen2,
         ] {
             let map = model.map().unwrap();
             for ask in map.asks().into_iter().chain(map.identity()) {
                 assert!(
                     matches!(
                         ask.how,
-                        How::Holding | How::Native(0xA1..=0xA4, 0x01..=0x04 | 0x21)
+                        How::Holding | How::Input | How::Native(0xA1..=0xA4, 0x01..=0x04 | 0x21)
                     ),
                     "{ask:?}"
                 );
