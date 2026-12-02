@@ -11,7 +11,7 @@
 //!
 //! The devices also announce their state over mDNS (`_ewelink._tcp`): not
 //! listened to here (a container behind a NAT does not hear it). The state
-//! is asked with `getState` every `poll_seconds`; a device that does not tell
+//! is asked with `info` every `poll_seconds`; a device that does not tell
 //! it there keeps the state its last command reported.
 //!
 //! Points: `on` for a single relay (`switch`), `on_1`… `on_N` for a device
@@ -462,7 +462,7 @@ fn availability(ctx: &DriverCtx, unit: &mut Unit, online: bool) {
 }
 
 async fn poll(sonoff: &Sonoff, ctx: &DriverCtx, unit: &mut Unit) {
-    match sonoff.send(unit, "getState", &json!({})).await {
+    match sonoff.send(unit, "info", &json!({})).await {
         Ok(params) => {
             unit.failures = 0;
             availability(ctx, unit, true);
@@ -472,6 +472,9 @@ async fn poll(sonoff: &Sonoff, ctx: &DriverCtx, unit: &mut Unit) {
         }
         Err(e) => {
             unit.failures = unit.failures.saturating_add(1);
+            if unit.failures == 1 {
+                tracing::info!(instance = %ctx.instance(), device = %unit.config.id, error = %format!("{e:#}"), "sonoff device did not answer");
+            }
             if unit.failures == OFFLINE_AFTER {
                 tracing::warn!(instance = %ctx.instance(), device = %unit.config.id, error = %format!("{e:#}"), "sonoff device unreachable");
                 availability(ctx, unit, false);
