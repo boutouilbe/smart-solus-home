@@ -9,15 +9,20 @@
 //! keeps it) and is stored in Moli's vault as `key-<deviceid>`; a device
 //! without a key is spoken to in clear (DIY mode).
 //!
-//! The devices also announce their state over mDNS (`_ewelink._tcp`): not
-//! listened to here (a container behind a NAT does not hear it). The state
-//! is asked with `info` every `poll_seconds`; a device that does not tell
-//! it there keeps the state its last command reported.
+//! The devices announce their state over mDNS (`_ewelink._tcp`), which a
+//! container behind a NAT does not hear. So every `poll_seconds` the driver
+//! asks each device its TXT record by unicast (a query from a port other than
+//! 5353 is answered to that port, which goes through the NAT); `info` (the
+//! eWeLink commands give no state) then only says the device is there: any
+//! eWeLink answer, even a refusal, means online. A device that answers
+//! neither keeps the state its last command reported.
 //!
 //! Points: `on` for a single relay (`switch`), `on_1`… `on_N` for a device
 //! with outlets (`switches`, outlet 0 is `on_1`). Protocol knowledge from
 //! SonoffLAN (MIT): no code copied.
 
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -40,6 +45,9 @@ const BETWEEN_TRIES: Duration = Duration::from_millis(200);
 /// Unreachable this many polls in a row: offline.
 const OFFLINE_AFTER: u32 = 3;
 const MAX_CHANNELS: u8 = 4;
+const MDNS_PORT: u16 = 5353;
+const MDNS_WAIT: Duration = Duration::from_millis(800);
+const MDNS_TXT: u16 = 16;
 
 fn default_poll() -> u64 {
     30
@@ -309,6 +317,98 @@ pub fn answer_params(answer: &Json, key: Option<&[u8; 16]>) -> anyhow::Result<Op
     }
 }
 
+/// An mDNS query for the TXT record of `eWeLink_<deviceid>._ewelink._tcp.local`.
+pub fn mdns_query(id: u16, deviceid: &str) -> Vec<u8> {
+    let mut q = Vec::with_capacity(64);
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    let instance = format!("eWeLink_{deviceid}");
+    for label in [instance.as_str(), "_ewelink", "_tcp", "local"] {
+        let bytes = &label.as_bytes()[..label.len().min(63)];
+        q.push(u8::try_from(bytes.len()).unwrap_or(63));
+        q.extend_from_slice(bytes);
+    }
+    q.push(0);
+    q.extend_from_slice(&MDNS_TXT.to_be_bytes());
+    q.extend_from_slice(&1u16.to_be_bytes());
+    q
+}
+
+fn skip_name(p: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let len = *p.get(i)?;
+        if len == 0 {
+            return Some(i + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            p.get(i + 1)?;
+            return Some(i + 2);
+        }
+        i += 1 + usize::from(len);
+    }
+}
+
+/// The `key=value` pairs of the TXT records in an mDNS answer to query `id`
+/// (some responders answer with id 0).
+pub fn mdns_txt(packet: &[u8], id: u16) -> Option<HashMap<String, String>> {
+    let p = packet;
+    let head = p.get(..12)?;
+    let answer_id = u16::from_be_bytes([head[0], head[1]]);
+    if head[2] & 0x80 == 0 || (answer_id != id && answer_id != 0) {
+        return None;
+    }
+    let count = |at: usize| usize::from(u16::from_be_bytes([head[at], head[at + 1]]));
+    let mut i = 12;
+    for _ in 0..count(4) {
+        i = skip_name(p, i)? + 4;
+    }
+    let mut out = HashMap::new();
+    for _ in 0..count(6) + count(8) + count(10) {
+        i = skip_name(p, i)?;
+        let record = p.get(i..i + 10)?;
+        let kind = u16::from_be_bytes([record[0], record[1]]);
+        let len = usize::from(u16::from_be_bytes([record[8], record[9]]));
+        let data = p.get(i + 10..i + 10 + len)?;
+        i += 10 + len;
+        if kind != MDNS_TXT {
+            continue;
+        }
+        let mut j = 0;
+        while j < data.len() {
+            let l = usize::from(data[j]);
+            let entry = data.get(j + 1..j + 1 + l)?;
+            if let Some((k, v)) = std::str::from_utf8(entry)
+                .ok()
+                .and_then(|e| e.split_once('='))
+            {
+                out.insert(k.to_owned(), v.to_owned());
+            }
+            j += 1 + l;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The state a TXT record carries (`data1`… `data4`, encrypted with `iv`
+/// when `encrypt=true`).
+pub fn txt_params<S: std::hash::BuildHasher>(
+    txt: &HashMap<String, String, S>,
+    key: Option<&[u8; 16]>,
+) -> anyhow::Result<Option<Json>> {
+    let data: String = (1..=4)
+        .filter_map(|n| txt.get(&format!("data{n}")))
+        .map(String::as_str)
+        .collect();
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let mut answer = json!({ "error": 0, "data": data });
+    if txt.get("encrypt").is_some_and(|v| v == "true") {
+        answer["iv"] = json!(txt.get("iv").context("encrypted TXT without iv")?);
+    }
+    answer_params(&answer, key)
+}
+
 /// The relays a state names: `on` from `switch`, `on_<n>` from `switches`.
 #[must_use]
 pub fn relays(params: &Json, channels: u8) -> Vec<(String, bool)> {
@@ -431,6 +531,8 @@ struct Unit {
     key: Option<[u8; 16]>,
     failures: u32,
     online: Option<bool>,
+    /// Whether the unicast mDNS answer was already logged (yes or no).
+    mdns_told: Option<bool>,
 }
 
 impl Sonoff {
@@ -445,6 +547,50 @@ impl Sonoff {
         );
         let answer = post(&host, port, path, &body).await?;
         answer_params(&answer, unit.key.as_ref())
+    }
+
+    /// `info`, to know the device is there: any eWeLink answer, even a
+    /// refusal (single relays say 422), means it is.
+    async fn reach(&self, unit: &Unit) -> anyhow::Result<Option<Json>> {
+        let (host, port) = unit.config.address()?;
+        let body = request_body(
+            &self.next_sequence(),
+            &unit.config.id,
+            &json!({}),
+            unit.key.as_ref(),
+            &random_iv()?,
+        );
+        let answer = post(&host, port, "info", &body).await?;
+        if answer["error"].as_i64().is_none() {
+            bail!("not an eWeLink answer");
+        }
+        Ok(answer_params(&answer, unit.key.as_ref()).ok().flatten())
+    }
+
+    /// The device's TXT record, asked by unicast mDNS.
+    async fn ask_txt(&self, unit: &Unit) -> Option<HashMap<String, String>> {
+        let (host, _) = unit.config.address().ok()?;
+        let ip: IpAddr = host.parse().ok()?;
+        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            .await
+            .ok()?;
+        let id = u16::try_from(self.next_sequence().parse::<u64>().ok()? % 65_521).ok()? + 1;
+        let query = mdns_query(id, &unit.config.id);
+        let mut buf = [0u8; 2048];
+        for _ in 0..2 {
+            socket.send_to(&query, (ip, MDNS_PORT)).await.ok()?;
+            let deadline = tokio::time::Instant::now() + MDNS_WAIT;
+            while let Ok(Ok((n, _))) =
+                tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await
+            {
+                if let Some(txt) = mdns_txt(&buf[..n], id)
+                    && txt.get("id").is_none_or(|v| v == &unit.config.id)
+                {
+                    return Some(txt);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -462,7 +608,27 @@ fn availability(ctx: &DriverCtx, unit: &mut Unit, online: bool) {
 }
 
 async fn poll(sonoff: &Sonoff, ctx: &DriverCtx, unit: &mut Unit) {
-    match sonoff.send(unit, "info", &json!({})).await {
+    let txt = sonoff.ask_txt(unit).await;
+    let state = txt.as_ref().map(|t| txt_params(t, unit.key.as_ref()));
+    let heard = matches!(state, Some(Ok(Some(_))));
+    if unit.mdns_told != Some(heard) {
+        unit.mdns_told = Some(heard);
+        match &state {
+            Some(Err(e)) => {
+                tracing::info!(instance = %ctx.instance(), device = %unit.config.id, error = %format!("{e:#}"), "sonoff state over mDNS unreadable");
+            }
+            _ => {
+                tracing::info!(instance = %ctx.instance(), device = %unit.config.id, heard, "sonoff state over unicast mDNS");
+            }
+        }
+    }
+    if let Some(Ok(Some(params))) = state {
+        unit.failures = 0;
+        availability(ctx, unit, true);
+        publish(ctx, unit, &params);
+        return;
+    }
+    match sonoff.reach(unit).await {
         Ok(params) => {
             unit.failures = 0;
             availability(ctx, unit, true);
@@ -537,6 +703,7 @@ async fn run(sonoff: &Sonoff, ctx: &mut DriverCtx) -> anyhow::Result<()> {
                 key,
                 failures: 0,
                 online: None,
+                mdns_told: None,
             }
         })
         .collect();
@@ -723,6 +890,73 @@ mod tests {
         assert_eq!(order_for("on_5", true, 4), None);
         assert_eq!(order_for("on_1", true, 0), None);
         assert_eq!(order_for("on", true, 2), None);
+    }
+
+    /// An mDNS answer: the question echoed, a PTR, then the TXT record
+    /// whose name points back at the question (compression).
+    fn answer(id: u16, entries: &[&str]) -> Vec<u8> {
+        let q = mdns_query(id, "1000aaaaaa");
+        let mut p = q[..12].to_vec();
+        p[2] = 0x84;
+        p[6..8].copy_from_slice(&2u16.to_be_bytes());
+        p.extend_from_slice(&q[12..]);
+        // PTR _ewelink._tcp.local -> the instance (pointer to offset 12).
+        p.extend_from_slice(&[0xC0, 12 + 1 + 18]);
+        p.extend_from_slice(&[0, 12, 0, 1, 0, 0, 0, 120, 0, 2, 0xC0, 12]);
+        let mut txt = Vec::new();
+        for e in entries {
+            txt.push(u8::try_from(e.len()).unwrap());
+            txt.extend_from_slice(e.as_bytes());
+        }
+        p.extend_from_slice(&[0xC0, 12, 0, 16, 0x80, 1, 0, 0, 0, 120]);
+        p.extend_from_slice(&u16::try_from(txt.len()).unwrap().to_be_bytes());
+        p.extend_from_slice(&txt);
+        p
+    }
+
+    #[test]
+    fn the_mdns_query_asks_the_txt_record() {
+        let q = mdns_query(0x1234, "1000aaaaaa");
+        assert_eq!(&q[..6], &[0x12, 0x34, 0, 0, 0, 1]);
+        assert_eq!(&q[12..31], b"\x12eWeLink_1000aaaaaa");
+        assert!(q.ends_with(b"\x05local\x00\x00\x10\x00\x01"));
+    }
+
+    #[test]
+    fn a_txt_answer_gives_the_state() {
+        let key = aes_key(KEY);
+        let iv = [9u8; 16];
+        let state = br#"{"switches":[{"switch":"on","outlet":2}]}"#;
+        let data = base64_encode(&encrypt(state, &key, &iv));
+        let (a, b) = data.split_at(10);
+        let entries = [
+            "id=1000aaaaaa".to_owned(),
+            "encrypt=true".to_owned(),
+            format!("iv={}", base64_encode(&iv)),
+            format!("data1={a}"),
+            format!("data2={b}"),
+        ];
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let txt = mdns_txt(&answer(77, &entries), 77).unwrap();
+        assert_eq!(txt["id"], "1000aaaaaa");
+        let params = txt_params(&txt, Some(&key)).unwrap().unwrap();
+        assert_eq!(relays(&params, 4), vec![("on_3".to_owned(), true)]);
+        assert!(
+            mdns_txt(&answer(77, &entries), 78).is_none(),
+            "another query"
+        );
+        assert!(
+            mdns_txt(&answer(77, &entries)[..40], 77).is_none(),
+            "cut short"
+        );
+    }
+
+    #[test]
+    fn a_clear_txt_answer_gives_the_state() {
+        let txt = mdns_txt(&answer(5, &["data1={\"switch\":\"off\"}"]), 5).unwrap();
+        let params = txt_params(&txt, None).unwrap().unwrap();
+        assert_eq!(relays(&params, 0), vec![("on".to_owned(), false)]);
+        assert!(txt_params(&HashMap::new(), None).unwrap().is_none());
     }
 
     #[test]
