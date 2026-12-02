@@ -13,8 +13,11 @@ le tout en base64 ; la réponse à une commande porte le nouvel état, chiffré 
   `iv`). Sinon, `info` dit seulement que l'appareil est là (les commandes eWeLink ne donnent pas
   l'état ; toute réponse, même un refus 422, vaut « en ligne ») et l'état reste celui de la
   dernière commande.
-- **Clés** : une par appareil, dans le coffre, `key-<deviceid>` (la `devicekey` du compte eWeLink,
-  celle que l'intégration SonoffLAN de Home Assistant garde en cache). Sans clé : en clair (DIY).
+- **Clés** : une par appareil, dans le coffre, `key-<deviceid>` (la `devicekey` du compte eWeLink).
+  `moli-os sonoff import` les y range depuis le compte de la personne, connectée sur la page OAuth
+  2.0 d'eWeLink par l'application de l'installateur (centre développeur eWeLink) : pas de Home
+  Assistant, pas de mot de passe dans Moli. Les appareils vont dans `devices_file`. Sans clé : en
+  clair (DIY).
 - **Adresses** : données dans la configuration (réservation DHCP conseillée). Les annonces mDNS
   multicast `_ewelink._tcp` ne sont pas écoutées : un conteneur derrière un NAT ne les entend pas.
 - **Plusieurs clients** : le serveur web de l'appareil ne traite qu'une requête à la fois ; une
