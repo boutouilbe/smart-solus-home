@@ -67,6 +67,9 @@ enum Command {
     /// Tuya devices.
     #[command(subcommand)]
     Tuya(TuyaCommand),
+    /// Sonoff (eWeLink) relays.
+    #[command(subcommand)]
+    Sonoff(SonoffCommand),
     /// Native Zigbee (EZSP coordinator).
     #[command(subcommand)]
     Zigbee(ZigbeeCommand),
@@ -105,6 +108,41 @@ enum TuyaCommand {
         /// the dashboard, or its `cloud_keys` file) and `cloud_region`.
         #[arg(long)]
         cloud: bool,
+        /// Only list what would be filed (no key shown, nothing written).
+        #[arg(long)]
+        summary: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SonoffCommand {
+    /// The eWeLink login page to open (the person logs in there, Moli never
+    /// sees the password). Needs the developer-centre application's
+    /// `app_id` and `app_secret` in the vault (`secrets set <instance> …`).
+    LoginUrl {
+        #[arg(long, default_value = "sonoff")]
+        instance: String,
+        /// The address registered for the application, where eWeLink sends
+        /// the browser back with a code.
+        #[arg(long)]
+        redirect: String,
+    },
+    /// File what the eWeLink account knows: keys into the encrypted store,
+    /// devices into the devices file (addresses already given kept). Keys
+    /// are never printed. Restart moli-os afterwards.
+    Import {
+        #[arg(long, default_value = "sonoff")]
+        instance: String,
+        /// The same address as for login-url.
+        #[arg(long)]
+        redirect: String,
+        /// The whole address the browser was sent back to (code, region).
+        #[arg(long)]
+        callback: String,
+        /// Default: the driver's devices_file, else `sonoff.json` in the
+        /// data directory.
+        #[arg(long)]
+        devices_file: Option<std::path::PathBuf>,
         /// Only list what would be filed (no key shown, nothing written).
         #[arg(long)]
         summary: bool,
@@ -287,6 +325,7 @@ fn main() -> anyhow::Result<()> {
             cloud,
             summary,
         }) => tuya_import(&config, &instance, devices_file, cloud, summary),
+        Command::Sonoff(command) => sonoff_command(&config, command),
         Command::Zigbee(command) => zigbee_command(&config, command),
         Command::Energy(EnergyCommand::Import) => energy_import(&config),
         Command::History(HistoryCommand::Import) => history_import(&config),
@@ -760,6 +799,105 @@ fn tuya_import(
         keys.len()
     );
     Ok(())
+}
+
+/// `moli-os sonoff …`: the eWeLink login, then the import.
+fn sonoff_command(config: &Config, command: SonoffCommand) -> anyhow::Result<()> {
+    let key = master_key(&config.server.data_dir, false)?
+        .context("no master key (MOLI_MASTER_KEY[_FILE], or master.key in the data directory)")?;
+    let vault = config.server.data_dir.join("secrets.enc");
+    let app = |instance: &str| -> anyhow::Result<moli_sonoff::cloud::App> {
+        let stored = |name: &str| {
+            moli_runtime::get_secret(&vault, &key, &format!("{instance}/{name}"))
+                .ok()
+                .flatten()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        let (id, secret) = stored("app_id").zip(stored("app_secret")).with_context(|| {
+            format!(
+                "no eWeLink application: pipe its app_id and app_secret into `moli-os secrets set {instance} app_id` and `… app_secret`"
+            )
+        })?;
+        Ok(moli_sonoff::cloud::App { id, secret })
+    };
+    match command {
+        SonoffCommand::LoginUrl { instance, redirect } => {
+            let app = app(&instance)?;
+            let seq = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+            let nonce = format!("{:08x}", seq & 0xffff_ffff);
+            println!(
+                "{}",
+                moli_sonoff::cloud::login_url(&app, &redirect, &instance, seq, &nonce)
+            );
+            Ok(())
+        }
+        SonoffCommand::Import {
+            instance,
+            redirect,
+            callback,
+            devices_file,
+            summary,
+        } => {
+            let app = app(&instance)?;
+            let (code, region) = moli_sonoff::cloud::callback(&callback)?;
+            let devices_file = devices_file
+                .or_else(|| {
+                    config
+                        .drivers
+                        .iter()
+                        .find(|d| d.id == instance && d.kind == "sonoff")
+                        .and_then(|d| d.options.get("devices_file"))
+                        .and_then(|v| v.as_str())
+                        .map(std::path::PathBuf::from)
+                })
+                .unwrap_or_else(|| config.server.data_dir.join("sonoff.json"));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let found = runtime
+                .block_on(moli_sonoff::cloud::import(&app, &redirect, &code, &region))
+                .context("the eWeLink cloud did not give the devices")?;
+            let existing: Option<moli_sonoff::DevicesFile> = match std::fs::read(&devices_file) {
+                Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            let (file, keys) = moli_sonoff::merge_import(found, existing.as_ref());
+            for line in moli_sonoff::import_summary(&file) {
+                println!("{line}");
+            }
+            if summary {
+                println!(
+                    "{} devices, nothing written (--summary); the import would write {}",
+                    file.devices.len(),
+                    devices_file.display()
+                );
+                return Ok(());
+            }
+            for (name, value) in &keys {
+                runtime.block_on(moli_runtime::set_secret(
+                    &vault,
+                    &key,
+                    &format!("{instance}/{name}"),
+                    value,
+                ))?;
+            }
+            let text = serde_json::to_string_pretty(&file)?;
+            std::fs::write(&devices_file, text + "\n")
+                .with_context(|| format!("cannot write {}", devices_file.display()))?;
+            keep_owner(&config.server.data_dir, &[&devices_file, &vault]);
+            println!(
+                "{} devices filed in {}, {} keys stored (encrypted); give the addresses, then restart moli-os",
+                file.devices.len(),
+                devices_file.display(),
+                keys.len()
+            );
+            Ok(())
+        }
+    }
 }
 
 fn zigbee_command(config: &Config, command: ZigbeeCommand) -> anyhow::Result<()> {
