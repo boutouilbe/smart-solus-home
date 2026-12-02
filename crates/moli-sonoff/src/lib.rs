@@ -21,6 +21,8 @@
 //! with outlets (`switches`, outlet 0 is `on_1`). Protocol knowledge from
 //! SonoffLAN (MIT): no code copied.
 
+pub mod cloud;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +36,7 @@ use md5::{Digest as _, Md5};
 use moli_core::{Access, Device, DeviceId, Kind, PointSpec, Semantic, Value};
 use moli_runtime::{BoxFuture, CommandRequest, Driver, DriverCtx};
 use ring::rand::{SecureRandom as _, SystemRandom};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 const DEFAULT_PORT: u16 = 8081;
@@ -61,6 +63,111 @@ pub struct Config {
     pub poll_seconds: u64,
     #[serde(rename = "device", default)]
     pub devices: Vec<DeviceConfig>,
+    /// The devices `moli-os sonoff import` filed from the eWeLink account
+    /// (JSON), added to `device` (a `device` with the same id wins).
+    #[serde(default)]
+    pub devices_file: Option<std::path::PathBuf>,
+}
+
+/// A device the import filed: no key (it is in the vault), an address
+/// given by hand or found on the network, none until then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDevice {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub uiid: u64,
+    /// `None`: not a relay Moli drives (kept to say so).
+    pub channels: Option<u8>,
+    #[serde(default)]
+    pub channel_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicesFile {
+    pub devices: Vec<FileDevice>,
+}
+
+/// What an import files: the devices (addresses already known kept), and
+/// the keys for the vault (`key-<id>`).
+pub fn merge_import(
+    found: Vec<cloud::CloudDevice>,
+    existing: Option<&DevicesFile>,
+) -> (DevicesFile, Vec<(String, String)>) {
+    let mut keys = Vec::new();
+    let devices = found
+        .into_iter()
+        .map(|d| {
+            if !d.devicekey.is_empty() {
+                keys.push((format!("key-{}", d.id), d.devicekey.clone()));
+            }
+            let host = existing
+                .and_then(|e| e.devices.iter().find(|x| x.id == d.id))
+                .and_then(|x| x.host.clone());
+            FileDevice {
+                id: d.id,
+                name: d.name,
+                uiid: d.uiid,
+                channels: d.channels,
+                channel_names: d.channel_names,
+                host,
+            }
+        })
+        .collect();
+    (DevicesFile { devices }, keys)
+}
+
+/// One line per device, for `--summary` and the end of an import.
+pub fn import_summary(file: &DevicesFile) -> Vec<String> {
+    file.devices
+        .iter()
+        .map(|d| {
+            let kind = match d.channels {
+                None => format!("not driven (uiid {})", d.uiid),
+                Some(0) => "1 relay".to_owned(),
+                Some(n) => format!("{n} outlets"),
+            };
+            let address = d.host.as_deref().unwrap_or("address to give");
+            format!("{} | {} | {kind} | {address}", d.id, d.name)
+        })
+        .collect()
+}
+
+impl Config {
+    /// `device` plus the devices file's relays that have an address.
+    fn with_file(mut self) -> anyhow::Result<Self> {
+        let Some(path) = self.devices_file.clone() else {
+            return Ok(self);
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+                "{} is missing: moli-os sonoff import files it",
+                path.display()
+            ),
+            Err(e) => return Err(e.into()),
+        };
+        let file: DevicesFile = serde_json::from_str(&text)
+            .with_context(|| format!("{} is not a Sonoff devices file", path.display()))?;
+        for d in file.devices {
+            if self.devices.iter().any(|x| x.id == d.id) {
+                continue;
+            }
+            let (Some(channels), Some(host)) = (d.channels, d.host) else {
+                continue;
+            };
+            self.devices.push(DeviceConfig {
+                id: d.id,
+                host,
+                name: Some(d.name).filter(|n| !n.is_empty()),
+                channels,
+                channel_names: d.channel_names,
+            });
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -100,11 +207,14 @@ impl Sonoff {
     /// A polling period out of 5..=3600 s, no device, a device without id or
     /// host, more than four outlets, or the same id twice.
     pub fn new(config: Config) -> anyhow::Result<Self> {
+        let config = config.with_file()?;
         if !(5..=3600).contains(&config.poll_seconds) {
             bail!("poll_seconds {}: from 5 to 3600", config.poll_seconds);
         }
         if config.devices.is_empty() {
-            bail!("no device: one [[driver.options.device]] per Sonoff");
+            bail!(
+                "no device with an address: one [[driver.options.device]] per Sonoff, or a devices_file (moli-os sonoff import) with addresses"
+            );
         }
         let mut seen = std::collections::HashSet::new();
         for d in &config.devices {
@@ -737,6 +847,7 @@ mod tests {
         Config {
             poll_seconds: 30,
             devices,
+            devices_file: None,
         }
     }
 
@@ -957,6 +1068,109 @@ mod tests {
         let params = txt_params(&txt, None).unwrap().unwrap();
         assert_eq!(relays(&params, 0), vec![("on".to_owned(), false)]);
         assert!(txt_params(&HashMap::new(), None).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_import_keeps_the_known_addresses_and_files_the_keys() {
+        let found = vec![
+            cloud::CloudDevice {
+                id: "1000aaaaaa".into(),
+                name: "Tv".into(),
+                uiid: 4,
+                channels: Some(4),
+                channel_names: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                devicekey: "k1".into(),
+            },
+            cloud::CloudDevice {
+                id: "1000bbbbbb".into(),
+                name: "RF".into(),
+                uiid: 28,
+                channels: None,
+                channel_names: Vec::new(),
+                devicekey: "k2".into(),
+            },
+        ];
+        let before = DevicesFile {
+            devices: vec![FileDevice {
+                id: "1000aaaaaa".into(),
+                name: "old".into(),
+                uiid: 4,
+                channels: Some(4),
+                channel_names: Vec::new(),
+                host: Some("192.168.77.20".into()),
+            }],
+        };
+        let (file, keys) = merge_import(found, Some(&before));
+        assert_eq!(file.devices[0].host.as_deref(), Some("192.168.77.20"));
+        assert_eq!(file.devices[0].name, "Tv");
+        assert_eq!(file.devices[1].host, None);
+        assert_eq!(
+            keys,
+            [
+                ("key-1000aaaaaa".to_owned(), "k1".to_owned()),
+                ("key-1000bbbbbb".to_owned(), "k2".to_owned())
+            ]
+        );
+        let lines = import_summary(&file);
+        assert!(lines[0].contains("4 outlets") && lines[0].contains("192.168.77.20"));
+        assert!(lines[1].contains("not driven (uiid 28)") && lines[1].contains("address to give"));
+    }
+
+    #[test]
+    fn the_devices_file_adds_the_relays_with_an_address() {
+        let dir = std::env::temp_dir().join(format!("moli-sonoff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sonoff.json");
+        let file = DevicesFile {
+            devices: vec![
+                FileDevice {
+                    id: "1000aaaaaa".into(),
+                    name: "Tv".into(),
+                    uiid: 4,
+                    channels: Some(4),
+                    channel_names: Vec::new(),
+                    host: Some("192.168.77.21".into()),
+                },
+                FileDevice {
+                    id: "1000bbbbbb".into(),
+                    name: "Sans adresse".into(),
+                    uiid: 1,
+                    channels: Some(0),
+                    channel_names: Vec::new(),
+                    host: None,
+                },
+                FileDevice {
+                    id: "1000cccccc".into(),
+                    name: "RF".into(),
+                    uiid: 28,
+                    channels: None,
+                    channel_names: Vec::new(),
+                    host: Some("192.168.77.22".into()),
+                },
+                FileDevice {
+                    id: "1000dddddd".into(),
+                    name: "Doublon".into(),
+                    uiid: 1,
+                    channels: Some(0),
+                    channel_names: Vec::new(),
+                    host: Some("192.168.77.23".into()),
+                },
+            ],
+        };
+        std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+        let mut c = config(vec![dev("1000dddddd", 0)]);
+        c.devices_file = Some(path.clone());
+        let s = Sonoff::new(c).unwrap();
+        let ids: Vec<&str> = s.config.devices.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["1000dddddd", "1000aaaaaa"]);
+        assert_eq!(
+            s.config.devices[0].host, "192.168.77.20",
+            "the configuration wins"
+        );
+        let mut missing = config(Vec::new());
+        missing.devices_file = Some(dir.join("absent.json"));
+        assert!(Sonoff::new(missing).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

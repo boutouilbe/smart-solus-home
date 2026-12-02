@@ -16,11 +16,14 @@ ssdp = []
 ports = [8081]
 
 [needs]
-# One per device: key-<deviceid> (its eWeLink devicekey). None for DIY mode.
-secrets = ["key-<deviceid>"]
+# One per device: key-<deviceid> (its eWeLink devicekey), filed by
+# `moli-os sonoff import` or piped by hand. None for DIY mode. app_id and
+# app_secret: the eWeLink developer-centre application the import logs in
+# through (OAuth 2.0; the person's password never reaches Moli).
+secrets = ["key-<deviceid>", "app_id", "app_secret"]
 vars = []
-options = ["poll_seconds", "device"]
+options = ["poll_seconds", "device", "devices_file"]
 
 [origin]
-reused = "aucun code repris : protocole LAN eWeLink (POST /zeroconf/<commande> sur le port 8081, AES-128-CBC avec md5(devicekey), getState, switch, switches) d'après SonoffLAN (MIT), vecteurs de test publics (RFC 1321, NIST SP 800-38A)"
+reused = "aucun code repris : API v2 et OAuth 2.0 de la plateforme CoolKit (documentation, ewelink-api-next MIT) ; protocole LAN eWeLink (POST /zeroconf/<commande> sur le port 8081, AES-128-CBC avec md5(devicekey), getState, switch, switches) d'après SonoffLAN (MIT), vecteurs de test publics (RFC 1321, NIST SP 800-38A)"
 author = "agent"
