@@ -45,6 +45,7 @@ moli-androidtv.workspace = true
 moli-appletv.workspace = true
 moli-melcloud.workspace = true
 moli-kasa.workspace = true
+moli-sonoff.workspace = true
 moli-recycleapp.workspace = true
 moli-engie.workspace = true
 moli-tapo.workspace = true
